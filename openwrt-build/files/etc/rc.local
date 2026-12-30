@@ -1,0 +1,10 @@
+# Put your custom commands here that should be executed once
+# the system init finished. By default this file does nothing.
+
+# ASA 5520 serial console is 9600 8N1. The kernel console= parameter
+# already sets this when booting from the combined image; re-assert it
+# here so the login shell is also 9600 when the kernel was started
+# some other way (e.g. TFTP with a different command line).
+stty -F /dev/ttyS0 9600 cs8 -parenb -cstopb 2>/dev/null
+
+exit 0

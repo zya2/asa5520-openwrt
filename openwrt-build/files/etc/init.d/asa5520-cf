@@ -1,0 +1,27 @@
+#!/bin/sh /etc/rc.common
+# ASA 5520: after the extroot pivot the CF FAT mount from preinit
+# lives under /rom/mnt/cf. Bind-mount it back to /mnt/cf so the CF
+# contents (owrt917-k8.bin, openwrt-overlay-v3.img, ...) stay visible
+# and reachable for maintenance. On shutdown, sync filesystems so
+# the overlay image on the FAT card is flushed.
+
+START=12
+STOP=89
+
+boot() {
+	mkdir -p /mnt/cf
+	if [ -d /rom/mnt/cf ] && grep -q ' /rom/mnt/cf ' /proc/mounts; then
+		mount --bind /rom/mnt/cf /mnt/cf 2>/dev/null
+	fi
+	if [ -f /tmp/asa5520-overlay-status ]; then
+		logger -t asa5520-overlay "$(cat /tmp/asa5520-overlay-status)"
+	fi
+}
+
+start() {
+	boot
+}
+
+stop() {
+	sync
+}

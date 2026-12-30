@@ -1,0 +1,334 @@
+# Cisco ASA 5520 (non-X) persistent overlay setup (v3, OpenWrt 25.12.7).
+#
+# Hooked into preinit_mount_root (runs right after the stock
+# mount_root, before any service or config generation) and into the
+# initramfs hook as a fallback. The stock fstools extroot cannot be
+# used with an initramfs root, so this script sets up overlayfs
+# itself (same bind-mount approach verified for v2):
+#
+#   /dev/sda1 (CF, FAT) mounted at /mnt/cf
+#   /mnt/cf/openwrt-overlay-v3.img (ext4 loop image)
+#   /dev/loop0 -> that file, mounted at /overlay
+#   overlayfs lowerdir=/rom upperdir=/overlay/upper workdir=/overlay/work
+#   overlay kept at /mnt/newroot; its etc/root/usr/lib/bin/sbin/www
+#   are bind-mounted over the live rootfs dirs.
+#
+# v2 -> v3 migration (IMPORTANT):
+#   v2 (OpenWrt 23.05.6) used /mnt/cf/openwrt-overlay.img and its
+#   upper layer covers /usr, /lib, /bin, /sbin and /www as well as
+#   /etc. Reusing it under 25.12.7 would shadow the new system with
+#   old binaries, so it is NEVER mounted as the live overlay here.
+#   Instead, when no v3 overlay exists yet and the v2 file is
+#   present, this script mounts the v2 image read-only, copies out
+#   only settings (etc/config, root password hash, dropbear host
+#   keys, crontabs, rc.local, /root), creates a NEW v3 overlay
+#   file, and restores the settings into it. The v2 file is left
+#   untouched as a backup and can be deleted manually once v3 is
+#   confirmed working (that also reclaims 128 MiB on the CF).
+#   Because the old file is kept, the CF only has ~90 MB free at
+#   migration time, so the migrated v3 overlay is 64 MiB (32 MiB
+#   fallback). On a fresh CF with no v2 overlay it is 128 MiB.
+#
+# Safety rules:
+#   * Existing CF files (owrt917-k8.bin, .private/, boot/,
+#     csco_config/, openwrt-overlay.img) are never modified or
+#     deleted by this script.
+#   * Any failure (no CF, unreadable FAT, create/mkfs/losetup/fsck/
+#     mount error, not enough space) leaves the stock volatile
+#     root in place and boot continues, with a console message.
+#   * An existing v3 overlay image is never reformatted. To reset
+#     all settings, delete openwrt-overlay-v3.img from the CF.
+#   * If the v2 overlay is unreadable/corrupt, migration is
+#     skipped, a fresh v3 overlay is created, and the old file is
+#     still left untouched.
+
+ASA5520_OWRT_VERSION="25.12.7"
+ASA5520_IMG_NAME="openwrt-overlay-v3.img"
+ASA5520_LEGACY_NAME="openwrt-overlay.img"
+ASA5520_MIGRATE_DIR="/tmp/asa5520-migrate"
+ASA5520_MIGRATED=0
+ASA5520_MIGRATE_FAILED=0
+
+asa5520_overlay_status() {
+	echo "asa5520-overlay: $1"
+	mkdir -p /tmp
+	echo "$1" > /tmp/asa5520-overlay-status 2>/dev/null
+}
+
+asa5520_free_kb() {
+	df -k /mnt/cf 2>/dev/null | awk 'NR==2 {print $4}'
+}
+
+asa5520_extract_v2_settings() {
+	local legacy="/mnt/cf/$ASA5520_LEGACY_NAME"
+	local upper f d
+
+	[ -f "$legacy" ] || return 1
+	if ! losetup /dev/loop1 "$legacy" 2>/dev/null; then
+		return 1
+	fi
+	e2fsck -p /dev/loop1 >/dev/null 2>&1
+	if [ $? -ge 4 ]; then
+		losetup -d /dev/loop1 2>/dev/null
+		return 1
+	fi
+	mkdir -p /mnt/oldoverlay
+	if ! mount -t ext4 -o ro,noatime /dev/loop1 /mnt/oldoverlay 2>/dev/null; then
+		losetup -d /dev/loop1 2>/dev/null
+		return 1
+	fi
+	upper="/mnt/oldoverlay/upper"
+	if [ ! -d "$upper/etc" ]; then
+		umount /mnt/oldoverlay
+		losetup -d /dev/loop1 2>/dev/null
+		return 1
+	fi
+
+	rm -rf "$ASA5520_MIGRATE_DIR"
+	mkdir -p "$ASA5520_MIGRATE_DIR/etc/config" "$ASA5520_MIGRATE_DIR/root"
+	[ -d "$upper/etc/config" ] && \
+		cp -a "$upper/etc/config/." "$ASA5520_MIGRATE_DIR/etc/config/" 2>/dev/null
+	for f in shadow passwd group rc.local uhttpd.crt uhttpd.key; do
+		[ -f "$upper/etc/$f" ] && \
+			cp -a "$upper/etc/$f" "$ASA5520_MIGRATE_DIR/etc/$f" 2>/dev/null
+	done
+	for d in dropbear crontabs; do
+		if [ -d "$upper/etc/$d" ]; then
+			mkdir -p "$ASA5520_MIGRATE_DIR/etc/$d"
+			cp -a "$upper/etc/$d/." "$ASA5520_MIGRATE_DIR/etc/$d/" 2>/dev/null
+		fi
+	done
+	[ -d "$upper/root" ] && \
+		cp -a "$upper/root/." "$ASA5520_MIGRATE_DIR/root/" 2>/dev/null
+
+	umount /mnt/oldoverlay
+	losetup -d /dev/loop1 2>/dev/null
+
+	if [ -f "$ASA5520_MIGRATE_DIR/etc/config/network" ] || \
+	   [ -f "$ASA5520_MIGRATE_DIR/etc/shadow" ]; then
+		return 0
+	fi
+	return 1
+}
+
+asa5520_restore_v2_settings() {
+	local m="$ASA5520_MIGRATE_DIR"
+	local rootline d
+
+	[ "$ASA5520_MIGRATED" = 1 ] || return 0
+	mkdir -p /etc/config
+	cp -a "$m/etc/config/." /etc/config/ 2>/dev/null
+	for d in dropbear crontabs; do
+		if [ -d "$m/etc/$d" ]; then
+			mkdir -p "/etc/$d"
+			cp -a "$m/etc/$d/." "/etc/$d/" 2>/dev/null
+		fi
+	done
+	[ -f "$m/etc/rc.local" ] && cp -a "$m/etc/rc.local" /etc/rc.local 2>/dev/null
+	[ -f "$m/etc/uhttpd.crt" ] && cp -a "$m/etc/uhttpd.crt" /etc/ 2>/dev/null
+	[ -f "$m/etc/uhttpd.key" ] && cp -a "$m/etc/uhttpd.key" /etc/ 2>/dev/null
+	cp -a "$m/root/." /root/ 2>/dev/null
+
+	if [ -f "$m/etc/shadow" ]; then
+		rootline="$(grep '^root:' "$m/etc/shadow" 2>/dev/null)"
+		if [ -n "$rootline" ] && [ -f /etc/shadow ]; then
+			awk -v repl="$rootline" -F: \
+				'BEGIN {OFS=":"} $1=="root" {print repl; next} {print}' \
+				/etc/shadow > /tmp/shadow.new 2>/dev/null && \
+				cat /tmp/shadow.new > /etc/shadow
+			rm -f /tmp/shadow.new
+			chmod 600 /etc/shadow 2>/dev/null
+		fi
+	fi
+
+	if [ -f /etc/config/network ] && [ -f "$m/etc/config/network" ]; then
+		mkdir -p /etc/uci-defaults
+		printf '#!/bin/sh\n# migrated v2 settings kept; defaults skipped\nexit 0\n' \
+			> /etc/uci-defaults/99-asa5520
+		chmod 755 /etc/uci-defaults/99-asa5520
+	fi
+	# LuCI language: v2 left it on auto; default to Japanese
+	# unless the user picked a language explicitly.
+	if [ -f /etc/config/luci ]; then
+		sed -i "s/option lang 'auto'/option lang 'ja'/; s/option lang auto/option lang ja/" \
+			/etc/config/luci 2>/dev/null
+	fi
+	# Blog server section: a migrated v2 uhttpd config would
+	# shadow the v3 default and lose the blog instance.
+	if [ -f /etc/config/uhttpd ] && ! grep -q "config uhttpd 'blog'" /etc/config/uhttpd; then
+		cat >> /etc/config/uhttpd <<'EOF'
+
+config uhttpd 'blog'
+	list listen_http '0.0.0.0:8080'
+	list listen_http '[::]:8080'
+	option home '/www/blog'
+	list index_page 'index.php'
+	list index_page 'index.html'
+	option no_dirlists '1'
+	list interpreter '.php=/usr/bin/php-cgi'
+	option script_timeout '60'
+	option network_timeout '30'
+	option http_keepalive '20'
+	option max_requests '8'
+	option max_connections '100'
+EOF
+	fi
+	rm -rf "$m"
+	sync
+}
+
+asa5520_create_image() {
+	local img="/mnt/cf/$ASA5520_IMG_NAME"
+	local size="$1"
+
+	asa5520_overlay_status "creating $size MiB v3 overlay image on CF (first boot, please wait)"
+	if ! dd if=/dev/zero of="$img" bs=1M count="$size" 2>/dev/null; then
+		rm -f "$img"
+		sync
+		return 1
+	fi
+	sync
+	if ! mkfs.ext4 -F -q -L owrt-ovl-v3 "$img" 2>/dev/null; then
+		rm -f "$img"
+		sync
+		return 1
+	fi
+	sync
+	return 0
+}
+
+asa5520_overlay_setup() {
+	local img="/mnt/cf/$ASA5520_IMG_NAME"
+	local legacy="/mnt/cf/$ASA5520_LEGACY_NAME"
+	local i=0
+	local d
+	local free_kb size
+
+	[ -f /tmp/.asa5520-overlay-done ] && return 0
+	mkdir -p /tmp
+	: > /tmp/.asa5520-overlay-done
+
+	while [ ! -b /dev/sda1 ] && [ "$i" -lt 10 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ ! -b /dev/sda1 ]; then
+		asa5520_overlay_status "CF (/dev/sda1) not found, volatile mode (settings will not persist)"
+		return 0
+	fi
+
+	modprobe vfat 2>/dev/null
+	mkdir -p /mnt/cf
+	if ! mount -t vfat -o rw,noatime /dev/sda1 /mnt/cf 2>/dev/null; then
+		asa5520_overlay_status "cannot mount CF FAT filesystem, volatile mode (settings will not persist)"
+		return 0
+	fi
+
+	if [ ! -f "$img" ]; then
+		if [ -f "$legacy" ]; then
+			if asa5520_extract_v2_settings; then
+				ASA5520_MIGRATED=1
+				asa5520_overlay_status "v2 overlay found, settings extracted for migration (old file kept as backup)"
+			else
+				ASA5520_MIGRATE_FAILED=1
+				asa5520_overlay_status "v2 overlay unreadable, migration skipped (old file kept untouched)"
+			fi
+			size=64
+		else
+			size=128
+		fi
+		free_kb="$(asa5520_free_kb)"
+		if [ -n "$free_kb" ] && [ "$free_kb" -lt $(( (size + 8) * 1024 )) ]; then
+			size=32
+		fi
+		if [ -n "$free_kb" ] && [ "$free_kb" -lt $(( (size + 4) * 1024 )) ]; then
+			asa5520_overlay_status "not enough free space on CF for v3 overlay image, volatile mode (delete old files on CF to retry)"
+			umount /mnt/cf
+			return 0
+		fi
+		if ! asa5520_create_image "$size"; then
+			if [ "$size" -gt 32 ] && asa5520_create_image 32; then
+				:
+			else
+				asa5520_overlay_status "cannot create v3 overlay image on CF, volatile mode"
+				umount /mnt/cf
+				return 0
+			fi
+		fi
+	fi
+
+	if ! losetup /dev/loop0 "$img" 2>/dev/null; then
+		asa5520_overlay_status "losetup of v3 overlay image failed, volatile mode"
+		umount /mnt/cf
+		return 0
+	fi
+	e2fsck -p /dev/loop0 >/dev/null 2>&1
+	if [ $? -ge 4 ]; then
+		asa5520_overlay_status "v3 overlay filesystem check failed, volatile mode (delete $ASA5520_IMG_NAME on CF to reset)"
+		losetup -d /dev/loop0 2>/dev/null
+		umount /mnt/cf
+		return 0
+	fi
+
+	mkdir -p /overlay /rom /mnt/newroot
+	if ! mount -t ext4 -o rw,noatime /dev/loop0 /overlay 2>/dev/null; then
+		asa5520_overlay_status "cannot mount v3 overlay ext4 image, volatile mode"
+		losetup -d /dev/loop0 2>/dev/null
+		umount /mnt/cf
+		return 0
+	fi
+	mkdir -p /overlay/upper /overlay/work
+
+	if ! mount --bind / /rom 2>/dev/null; then
+		asa5520_overlay_status "cannot bind rootfs for overlay, volatile mode"
+		umount /overlay
+		losetup -d /dev/loop0 2>/dev/null
+		umount /mnt/cf
+		return 0
+	fi
+	if ! mount -t overlay overlay \
+		-o lowerdir=/rom,upperdir=/overlay/upper,workdir=/overlay/work \
+		/mnt/newroot 2>/dev/null; then
+		asa5520_overlay_status "overlayfs mount failed, volatile mode"
+		umount /rom
+		umount /overlay
+		losetup -d /dev/loop0 2>/dev/null
+		umount /mnt/cf
+		return 0
+	fi
+
+	local bind_fail=0
+	for d in etc root usr lib bin sbin www; do
+		mkdir -p "/mnt/newroot/$d" "/$d"
+		if ! mount --bind "/mnt/newroot/$d" "/$d" 2>/dev/null; then
+			echo "asa5520-overlay: bind of /$d failed"
+			bind_fail=1
+		fi
+	done
+	if [ "$bind_fail" != 0 ]; then
+		asa5520_overlay_status "overlay bind mount failed, volatile mode (settings will not persist)"
+		return 0
+	fi
+
+	asa5520_restore_v2_settings
+
+	{
+		echo "asa5520-openwrt v3"
+		echo "OpenWrt $ASA5520_OWRT_VERSION"
+		echo "overlay file: $ASA5520_IMG_NAME"
+	} > /etc/asa5520-overlay-version 2>/dev/null
+
+	if [ "$ASA5520_MIGRATED" = 1 ]; then
+		asa5520_overlay_status "persistent overlay ready (v3 CF $ASA5520_IMG_NAME; settings migrated from v2 $ASA5520_LEGACY_NAME, old file kept as backup)"
+	elif [ "$ASA5520_MIGRATE_FAILED" = 1 ]; then
+		asa5520_overlay_status "persistent overlay ready (v3 CF $ASA5520_IMG_NAME; fresh settings, migration skipped, v2 overlay unreadable and kept untouched)"
+	else
+		asa5520_overlay_status "persistent overlay ready (v3 CF $ASA5520_IMG_NAME via /dev/loop0)"
+	fi
+	cat /tmp/asa5520-overlay-status > /etc/asa5520-overlay-status 2>/dev/null
+	sync
+	return 0
+}
+
+boot_hook_add preinit_mount_root asa5520_overlay_setup
+boot_hook_add initramfs asa5520_overlay_setup

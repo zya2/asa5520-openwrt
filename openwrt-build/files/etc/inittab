@@ -1,0 +1,10 @@
+::sysinit:/etc/init.d/rcS S boot
+::shutdown:/etc/init.d/rcS K shutdown
+# Serial console for ASA 5520: 9600 8N1.
+# The baud rate itself comes from the kernel command line
+# (console=ttyS0,9600n8, set via CONFIG_GRUB_BAUDRATE=9600 in the
+# ImageBuilder .config) and /etc/rc.local re-asserts it with stty.
+# This file is otherwise identical to the stock x86/generic inittab.
+ttyS0::askfirst:/usr/libexec/login.sh
+hvc0::askfirst:/usr/libexec/login.sh
+tty1::askfirst:/usr/libexec/login.sh

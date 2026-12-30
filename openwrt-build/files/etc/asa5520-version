@@ -1,0 +1,6 @@
+asa5520-openwrt v3
+OpenWrt 25.12.7 x86/generic (Linux 6.12.122) for Cisco ASA 5520 (non-X)
+Ports (assumed mapping): WAN=eth4 (GE0/0), LAN br-lan=eth1,eth2,eth3,eth5 (GE0/3,GE0/2,GE0/1,Management), eth0/eth6 unused (internal)
+Persistence: ext4 loop image openwrt-overlay-v3.img on CF /dev/sda1 as overlay (128 MiB fresh, 64 MiB when migrated from v2); v2 openwrt-overlay.img settings are migrated, old file kept as backup; volatile fallback if CF unavailable
+Serial console 9600 8N1, LuCI (Japanese), hostname asa5520, timezone Asia/Tokyo, NTP (sysntpd) enabled, package manager apk
+PHP 8.4 blog/web server: uhttpd+php-cgi on port 8080, docroot /www/blog (persistent overlay); LuCI on port 80

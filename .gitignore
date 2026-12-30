@@ -1,0 +1,29 @@
+# Stock Cisco firmware and built images: never commit these.
+# The built image contains proprietary Cisco loader code.
+*.bin
+asa*.bin
+owrt*.bin
+*.img
+*.img.gz
+*.cpio.gz
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.ko
+*.ipk
+*.apk
+
+# Build outputs and caches
+dist/
+openwrt-build/dl/
+openwrt-build/work/
+openwrt-build/out/
+openwrt-build/logs/
+tests/work/
+tests/qemu.log
+
+# Generated at build time from the host tzdata
+openwrt-build/files/usr/share/zoneinfo/Asia/Tokyo
+
+__pycache__/
+*.pyc

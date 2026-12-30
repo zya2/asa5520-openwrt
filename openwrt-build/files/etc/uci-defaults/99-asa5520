@@ -1,0 +1,111 @@
+#!/bin/sh
+# Cisco ASA 5520 (non-X) first-boot defaults for OpenWrt x86/generic.
+# v3: port mapping from real-hardware MAC addresses (assumed, the
+# owner approved proceeding on this mapping; verify by plugging one
+# cable at a time and watching "NIC Link is Up" messages):
+#
+#   eth5 (MAC ...:79) = Management        -> LAN bridge
+#   eth4 (MAC ...:7a) = GigabitEthernet0/0 -> WAN (DHCP client)
+#   eth3 (MAC ...:7b) = GigabitEthernet0/1 -> LAN bridge
+#   eth2 (MAC ...:7c) = GigabitEthernet0/2 -> LAN bridge
+#   eth1 (MAC ...:7d) = GigabitEthernet0/3 -> LAN bridge
+#   eth0, eth6 (MAC 00:00:00:01:00:0x) = internal, NOT used anywhere
+#
+# This script runs once at first boot (with the persistent overlay,
+# the generated config then survives reboots and this script does
+# not run again; deleting openwrt-overlay-v3.img on the CF resets to
+# these defaults). LAN ports that do not exist at first boot are
+# skipped so the bridge still comes up.
+
+WAN_DEV="eth4"
+LAN_PORTS=""
+for p in eth1 eth2 eth3 eth5; do
+	[ -e "/sys/class/net/$p" ] && LAN_PORTS="$LAN_PORTS $p"
+done
+LAN_PORTS="${LAN_PORTS# }"
+[ -n "$LAN_PORTS" ] || LAN_PORTS="eth1 eth2 eth3 eth5"
+
+# Record what was detected, for later inspection over SSH/LuCI.
+{
+	echo "asa5520 first-boot port setup (v3)"
+	date
+	echo "WAN: $WAN_DEV"
+	echo "LAN bridge ports: $LAN_PORTS"
+	echo "unused (internal): eth0 eth6"
+	ip -o link show
+} > /etc/asa5520-ports.txt 2>/dev/null
+
+# --- network ----------------------------------------------------------------
+# Rewrite /etc/config/network from scratch (loopback/lan/wan/wan6).
+# Firewall and DHCP configs refer to the lan/wan interface names, which
+# are kept, so they need no changes.
+while uci -q delete network.@interface[0]; do :; done
+while uci -q delete network.@device[0]; do :; done
+uci -q delete network.globals
+
+uci set network.loopback=interface
+uci set network.loopback.device='lo'
+uci set network.loopback.proto='static'
+uci set network.loopback.ipaddr='127.0.0.1'
+uci set network.loopback.netmask='255.0.0.0'
+
+uci add network device >/dev/null
+uci set network.@device[-1].name='br-lan'
+uci set network.@device[-1].type='bridge'
+for p in $LAN_PORTS; do
+	uci add_list network.@device[-1].ports="$p"
+done
+
+uci set network.lan=interface
+uci set network.lan.device='br-lan'
+uci set network.lan.proto='static'
+uci set network.lan.ipaddr='192.168.1.1'
+uci set network.lan.netmask='255.255.255.0'
+uci set network.lan.ip6assign='60'
+
+uci set network.wan=interface
+uci set network.wan.device="$WAN_DEV"
+uci set network.wan.proto='dhcp'
+
+uci set network.wan6=interface
+uci set network.wan6.device="$WAN_DEV"
+uci set network.wan6.proto='dhcpv6'
+
+uci commit network
+
+# --- system: hostname, timezone, NTP -----------------------------------------
+# The RTC battery may be dead (clock returns to 2003), so NTP client
+# (sysntpd) must be enabled to correct the time after boot.
+cur_hostname="$(uci -q get system.@system[0].hostname)"
+if [ -z "$cur_hostname" ] || [ "$cur_hostname" = "OpenWrt" ]; then
+	uci set system.@system[0].hostname='asa5520'
+fi
+cur_zonename="$(uci -q get system.@system[0].zonename)"
+if [ -z "$cur_zonename" ] || [ "$cur_zonename" = "UTC" ]; then
+	uci set system.@system[0].zonename='Asia/Tokyo'
+	uci set system.@system[0].timezone='JST-9'
+fi
+
+uci set system.ntp=timeserver
+uci set system.ntp.enabled='1'
+uci set system.ntp.enable_server='0'
+if [ -z "$(uci -q get system.ntp.server)" ]; then
+	uci add_list system.ntp.server='0.openwrt.pool.ntp.org'
+	uci add_list system.ntp.server='1.openwrt.pool.ntp.org'
+	uci add_list system.ntp.server='2.openwrt.pool.ntp.org'
+	uci add_list system.ntp.server='3.openwrt.pool.ntp.org'
+fi
+uci commit system
+
+# LuCI in Japanese by default (i18n package alone leaves lang=auto).
+if [ -f /etc/config/luci ]; then
+	uci set luci.main.lang='ja'
+	uci commit luci
+fi
+
+# Root password is intentionally NOT set here. Set it at first login
+# (serial console or LuCI at http://192.168.1.1/) before connecting
+# the WAN port to anything untrusted. With the persistent overlay
+# the password then survives reboots.
+
+exit 0
